@@ -1017,7 +1017,9 @@ function StudentForm({initial,groups,courseNames,data,onSave,onCancel,isEdit}){
         {(courseNames||COURSES).map((c,i)=><option key={i} value={c}>{c}</option>)}
       </Select>
       <Select label="Grade" required value={f.grade||'Grade 0'} onChange={set('grade')}>
-        {getGrades(data).map(g=><option key={g}>{g}</option>)}
+        {[...getGrades(data), 'COM'].map(g => (
+  <option key={g}>{g}</option>
+))}
       </Select>
       <Input label="تاريخ البداية" required type="date" value={f.startDate} onChange={set('startDate')}/>
     </div>
