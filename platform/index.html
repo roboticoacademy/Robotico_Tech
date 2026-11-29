@@ -840,16 +840,11 @@ async function sha(str){const b=await crypto.subtle.digest('SHA-256',new TextEnc
 const rand=()=>[...crypto.getRandomValues(new Uint8Array(8))].map(x=>x.toString(16).padStart(2,'0')).join('');
 const phoneKey=p=>(p||'').replace(/[^0-9]/g,'').slice(-10);
 // ─── PASSWORD VAULT: passwords kept ENCRYPTED (AES-GCM) in the data ─────────────
-// The key comes from a "vault passphrase" that only the management knows. It is never saved anywhere;
-// it stays in memory until the page is closed. Without it, the stored text (passEnc) is unreadable.
+// The encryption key lives in Firestore doc secure/vaultKey, which the Firestore Rules let ONLY admins read.
+// Students/instructors can see the encrypted text (passEnc) in the data, but can't read the key, so it stays unreadable.
 let VAULT_KEY=null;
-const VAULT_CHECK='robotico-vault-ok';
 const b64=u8=>{let s='';u8.forEach(x=>s+=String.fromCharCode(x));return btoa(s);};
 const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-async function vaultDerive(phrase,saltB64){
-  const base=await crypto.subtle.importKey('raw',new TextEncoder().encode(phrase),'PBKDF2',false,['deriveKey']);
-  return crypto.subtle.deriveKey({name:'PBKDF2',salt:unb64(saltB64),iterations:200000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
-}
 async function vaultEnc(key,text){
   const iv=crypto.getRandomValues(new Uint8Array(12));
   const c=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(String(text)));
@@ -860,74 +855,49 @@ async function vaultDec(key,s){
   const p=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv)},key,unb64(c));
   return new TextDecoder().decode(p);
 }
-// small popup that asks for the vault passphrase (mode: 'create' | 'unlock')
-function askVaultPhrase(mode,wrong){
-  return new Promise(res=>{
-    const o=document.createElement('div');
-    o.style.cssText='position:fixed;inset:0;background:rgba(7,21,42,.8);z-index:100001;display:flex;align-items:center;justify-content:center;padding:16px';
-    const create=mode==='create';
-    o.innerHTML='<div style="background:#fff;border-radius:16px;max-width:440px;width:100%;padding:22px;font-family:Cairo,sans-serif;direction:rtl">'
-      +'<div style="font-weight:800;font-size:16px;color:#0B1F3A;margin-bottom:8px">🔐 '+(create?'إنشاء كلمة سر الخزنة':'فتح خزنة كلمات المرور')+'</div>'
-      +'<div style="font-size:13px;color:#64748B;margin-bottom:12px">'+(create
-        ?'كلمات مرور الطلاب والمحاضرين هتتحفظ متشفّرة بالكلمة دي. الإدارة بس اللي تعرفها. <b style="color:#B83232">لو نسيتيها مش هتقدري تشوفي كلمات المرور المحفوظة</b> (هتضطري تعملي كلمات مرور جديدة). 8 حروف على الأقل.'
-        :'اكتبي كلمة سر الخزنة عشان تظهر كلمات المرور.')+'</div>'
-      +(wrong?'<div style="font-size:13px;color:#B83232;margin-bottom:8px;font-weight:700">❌ كلمة سر الخزنة غير صحيحة</div>':'')
-      +'<input id="vp1" type="password" placeholder="كلمة سر الخزنة" style="width:100%;padding:10px;border:1.5px solid #E6E1D6;border-radius:10px;margin-bottom:8px;font-family:inherit">'
-      +(create?'<input id="vp2" type="password" placeholder="أعيدي كتابتها للتأكيد" style="width:100%;padding:10px;border:1.5px solid #E6E1D6;border-radius:10px;margin-bottom:8px;font-family:inherit">':'')
-      +'<div id="vperr" style="font-size:12px;color:#B83232;min-height:16px"></div>'
-      +'<div style="display:flex;gap:8px;margin-top:10px"><button id="vpno" style="flex:1;padding:10px;border-radius:10px;border:1.5px solid #0B1F3A;background:#fff;font-weight:700;cursor:pointer">إلغاء</button><button id="vpok" style="flex:1;padding:10px;border-radius:10px;border:none;background:#0B1F3A;color:#fff;font-weight:700;cursor:pointer">'+(create?'إنشاء':'فتح')+'</button></div></div>';
-    document.body.appendChild(o);
-    const i1=o.querySelector('#vp1'),i2=o.querySelector('#vp2'),er=o.querySelector('#vperr');i1.focus();
-    const done=v=>{o.remove();res(v);};
-    const ok=()=>{const a=i1.value;
-      if(create){if(a.length<8){er.textContent='لازم 8 حروف على الأقل';return;}if(a!==i2.value){er.textContent='الكلمتين مش زي بعض';return;}}
-      else if(!a){er.textContent='اكتبي كلمة السر';return;}
-      done(a);};
-    o.querySelector('#vpok').onclick=ok;o.querySelector('#vpno').onclick=()=>done(null);
-    o.querySelectorAll('input').forEach(x=>x.onkeydown=e=>{if(e.key==='Enter')ok();});
-  });
-}
-// returns {key,vault} or null. vault = data.vault ({salt,check}). allowCreate: make a new vault if none exists.
-async function getVaultKey(vault,allowCreate){
-  if(VAULT_KEY&&vault)return {key:VAULT_KEY,vault};
-  if(!vault){
-    if(!allowCreate)return null;
-    const ph=await askVaultPhrase('create');if(!ph)return null;
-    const salt=b64(crypto.getRandomValues(new Uint8Array(16)));
-    const key=await vaultDerive(ph,salt);
-    VAULT_KEY=key;return {key,vault:{salt,check:await vaultEnc(key,VAULT_CHECK)}};
-  }
-  for(let i=0;i<3;i++){
-    const ph=await askVaultPhrase('unlock',i>0);if(!ph)return null;
-    const key=await vaultDerive(ph,vault.salt);
-    try{if(await vaultDec(key,vault.check)===VAULT_CHECK){VAULT_KEY=key;return {key,vault};}}catch(e){}
-  }
-  return null;
+// returns the key, or null if this user isn't allowed (not admin) / Firebase not ready.
+// allowCreate: if no key exists yet, make one (first time only).
+async function getVaultKey(allowCreate){
+  if(VAULT_KEY)return VAULT_KEY;
+  if(!window.db||!window.firebaseFirestore)return null;
+  const {doc,getDoc,setDoc}=window.firebaseFirestore;
+  const ref=doc(window.db,'secure','vaultKey');
+  let sn;
+  try{sn=await getDoc(ref);}catch(e){console.warn('vault key not readable:',e.code||e);return null;} // no permission → not admin
+  const imp=raw=>crypto.subtle.importKey('raw',unb64(raw),{name:'AES-GCM'},false,['encrypt','decrypt']);
+  if(sn.exists()&&sn.data().k){VAULT_KEY=await imp(sn.data().k);return VAULT_KEY;}
+  if(!allowCreate)return null;
+  const raw=b64(crypto.getRandomValues(new Uint8Array(32)));
+  try{await setDoc(ref,{k:raw,createdAt:new Date().toISOString()});}catch(e){console.warn('vault key not writable:',e.code||e);return null;}
+  VAULT_KEY=await imp(raw);return VAULT_KEY;
 }
 // React hook: gives the readable password of a user (plain while not yet secured, or decrypted from passEnc)
-function usePlainPass(u,vault){
+function usePlainPass(u){
   const [pass,setPass]=useState('');
-  const [status,setStatus]=useState('none'); // ok | locked | none | error
-  const [tick,setTick]=useState(0);
+  const [status,setStatus]=useState('none'); // ok | loading | locked | none | error
   useEffect(()=>{
     let live=true;
     if(!u){setPass('');setStatus('none');return;}
     if(u.password){setPass(String(u.password));setStatus('ok');return;}
     if(!u.passEnc){setPass('');setStatus('none');return;}
-    if(!VAULT_KEY||!vault){setPass('');setStatus('locked');return;}
-    vaultDec(VAULT_KEY,u.passEnc).then(x=>{if(live){setPass(x);setStatus('ok');}}).catch(()=>{if(live){setPass('');setStatus('error');}});
+    setStatus('loading');
+    getVaultKey(false).then(k=>{
+      if(!live)return;
+      if(!k){setPass('');setStatus('locked');return;}
+      return vaultDec(k,u.passEnc).then(x=>{if(live){setPass(x);setStatus('ok');}});
+    }).catch(()=>{if(live){setPass('');setStatus('error');}});
     return ()=>{live=false;};
-  },[u&&u.password,u&&u.passEnc,vault&&vault.salt,tick]);
-  async function unlock(){const r=await getVaultKey(vault,false);if(r)setTick(t=>t+1);else if(!vault)alert('لسه مفيش خزنة كلمات مرور. هتتعمل تلقائياً أول مرة تعملي كلمة مرور جديدة.');}
-  return {pass,status,unlock};
+  },[u&&u.password,u&&u.passEnc]);
+  return {pass,status};
 }
 // small inline view of a password for tables
-function PassText({u,vault}){
-  const c=usePlainPass(u,vault);
+function PassText({u}){
+  const c=usePlainPass(u);
   if(c.status==='ok')return <span>{c.pass}</span>;
-  if(c.status==='locked')return <button className="btn btn-ghost btn-sm" style={{fontSize:10,padding:'2px 6px'}} onClick={c.unlock}>🔒 إظهار</button>;
-  if(c.status==='error')return <span style={{color:'var(--danger)'}}>⚠️ تعذّر فك التشفير</span>;
-  return <span title="كلمة المرور غير محفوظة — اعملي كلمة مرور جديدة">—</span>;
+  if(c.status==='loading')return <span>…</span>;
+  if(c.status==='locked')return <span title="للإدارة فقط">🔒</span>;
+  if(c.status==='error')return <span style={{color:'var(--danger)'}}>⚠️</span>;
+  return <span title="لا توجد كلمة مرور محفوظة">—</span>;
 }
 async function getLoginMap(){
   const {doc,getDoc}=window.firebaseFirestore;
@@ -2784,11 +2754,7 @@ function StudentDetail({student,data,update,onClose,setShowReceipt}){
   const atts=data.attendance.filter(a=>a.studentId===student.id).sort((a,b)=>a.lectureNum-b.lectureNum);
   const pays=data.payments.filter(p=>p.studentId===student.id).sort((a,b)=>new Date(b.date)-new Date(a.date));
   const usr=data.users.find(u=>u.studentId===student.id);
-  const cred=usePlainPass(usr,data.vault);
-  function resetStudentPass(){
-    if(!confirm('هيتعمل للطالب كلمة مرور جديدة، والقديمة هتبطل تشتغل. متأكدة؟'))return;
-    update('users',data.users.map(u=>u.id===usr.id?{...u,password:makePass()}:u));
-  }
+  const cred=usePlainPass(usr);
   const grp=data.groups.find(g=>g.id===student.groupId);
 
   function addPayment(){
@@ -2933,7 +2899,7 @@ function StudentDetail({student,data,update,onClose,setShowReceipt}){
           {student.status==='suspended'?'⏸️ حساب الطالب موقوف - بيانات الدخول غير صالحة حالياً':'✅ بيانات الدخول نشطة'}
         </div>
         <div style={{background:'var(--light-gray)',borderRadius:10,padding:'10px 14px',marginBottom:12,fontSize:12,color:'var(--gray)'}}>
-          🔒 كلمة المرور محفوظة متشفّرة. تظهر بعد إدخال كلمة سر الخزنة (الإدارة بس).
+          🔒 كلمة المرور محفوظة متشفّرة، وبتظهر للإدارة بس.
         </div>
         <div className="form-group">
           <label className="form-label">اسم المستخدم</label>
@@ -2946,15 +2912,14 @@ function StudentDetail({student,data,update,onClose,setShowReceipt}){
           <div className="cred-box">
             {cred.status==='ok'&&<><span className="cred-text">{cred.pass}</span>
               <button className="btn btn-ghost btn-sm" onClick={()=>{navigator.clipboard.writeText(cred.pass);}}>نسخ</button></>}
-            {cred.status==='locked'&&<><span className="cred-text">••••••••</span>
-              <button className="btn btn-outline btn-sm" onClick={cred.unlock}>🔓 إظهار</button></>}
-            {cred.status==='none'&&<span className="cred-text" style={{fontSize:12,color:'var(--gray)'}}>غير محفوظة (اتعمل الحساب قبل الخزنة) — اضغطي "كلمة مرور جديدة"</span>}
-            {cred.status==='error'&&<span className="cred-text" style={{fontSize:12,color:'var(--danger)'}}>⚠️ تعذّر فك التشفير — اضغطي "كلمة مرور جديدة"</span>}
+            {cred.status==='loading'&&<span className="cred-text">…</span>}
+            {cred.status==='locked'&&<span className="cred-text" style={{fontSize:12,color:'var(--gray)'}}>🔒 للإدارة فقط</span>}
+            {cred.status==='none'&&<span className="cred-text" style={{fontSize:12,color:'var(--gray)'}}>⏳ هتتعمل تلقائياً أول ما الأدمن يدخل</span>}
+            {cred.status==='error'&&<span className="cred-text" style={{fontSize:12,color:'var(--danger)'}}>⚠️ تعذّر فك التشفير</span>}
           </div>
           {usr.password&&<div style={{fontSize:11.5,color:'var(--orange-dark)',marginTop:4}}>⏳ جاري تأمين الحساب...</div>}
         </div>
         <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
-        <button className="btn btn-outline" onClick={resetStudentPass}>🔄 كلمة مرور جديدة</button>
         {student.phone&&cred.status==='ok'&&<a className="btn btn-wa" href={waLink(student.phone,`مرحباً ${student.name}،
 بيانات دخول منصة روبوتيكو:
 اسم المستخدم: ${usr.username}
@@ -3334,12 +3299,8 @@ function InstructorsModule({data,update,lang='ar'}){
   const [editInst,setEditInst]=useState(null);
   const [newCreds,setNewCreds]=useState(null);
   const credUser=newCreds?data.users.find(u=>u.id===newCreds.uid):null;
-  const icred=usePlainPass(credUser,data.vault);
+  const icred=usePlainPass(credUser);
   const shownPass=icred.status==='ok'?icred.pass:'';
-  function resetInstPass(){
-    if(!credUser||!confirm('هيتعمل للمحاضر كلمة مرور جديدة، والقديمة هتبطل تشتغل. متأكدة؟'))return;
-    update('users',data.users.map(u=>u.id===credUser.id?{...u,password:makePass()}:u));
-  }
   const [search,setSearch]=useState('');
   const [filterStatus,setFilterStatus]=useState('');
   const [fileInst,setFileInst]=useState(null);
@@ -3526,7 +3487,6 @@ function InstructorsModule({data,update,lang='ar'}){
     {newCreds&&<Modal show={!!newCreds} onClose={()=>setNewCreds(null)} title={lang==='ar'?'بيانات دخول المحاضر':'Instructor Login Credentials'} size="modal-sm"
       footer={<>
         <button className="btn btn-ghost btn-sm" onClick={()=>setNewCreds(null)}>{T[lang].cancel}</button>
-        <button className="btn btn-outline btn-sm" onClick={resetInstPass}>🔄 {lang==='ar'?'كلمة مرور جديدة':'New password'}</button>
         {newCreds.phone&&shownPass&&<a className="btn btn-wa btn-sm" href={waLink(newCreds.phone,lang==='ar'?`مرحباً ${newCreds.name}،
 بيانات دخول منصة روبوتيكو:
 اسم المستخدم: ${newCreds.username}
@@ -3548,9 +3508,9 @@ Password: ${shownPass}`)} target="_blank" rel="noreferrer">💬 {T[lang].whatsap
         <div className="cred-box">
           {icred.status==='ok'&&<><span className="cred-text">{icred.pass}</span>
             <button className="btn btn-ghost btn-sm" onClick={()=>{navigator.clipboard.writeText(icred.pass);}}>{lang==='ar'?'نسخ':'Copy'}</button></>}
-          {icred.status==='locked'&&<><span className="cred-text">••••••••</span>
-            <button className="btn btn-outline btn-sm" onClick={icred.unlock}>🔓 {lang==='ar'?'إظهار':'Show'}</button></>}
-          {icred.status==='none'&&<span className="cred-text" style={{fontSize:12,color:'var(--gray)'}}>{lang==='ar'?'غير محفوظة — اضغطي "كلمة مرور جديدة"':'Not stored — press "New password"'}</span>}
+          {icred.status==='loading'&&<span className="cred-text">…</span>}
+          {icred.status==='locked'&&<span className="cred-text" style={{fontSize:12,color:'var(--gray)'}}>🔒 {lang==='ar'?'للإدارة فقط':'Admins only'}</span>}
+          {icred.status==='none'&&<span className="cred-text" style={{fontSize:12,color:'var(--gray)'}}>{lang==='ar'?'⏳ هتتعمل تلقائياً أول ما الأدمن يدخل':'⏳ Will be created automatically when an admin signs in'}</span>}
           {icred.status==='error'&&<span className="cred-text" style={{fontSize:12,color:'var(--danger)'}}>⚠️ {lang==='ar'?'تعذّر فك التشفير':'Could not decrypt'}</span>}
         </div>
         {credUser&&credUser.password&&<div style={{fontSize:11.5,color:'var(--orange-dark)',marginTop:4}}>⏳ {lang==='ar'?'جاري تأمين الحساب...':'Securing account...'}</div>}
@@ -4245,6 +4205,7 @@ function UsersModule({data,update,currentUser}){
 
   function saveUserEdit(){
     if(!editUname.trim()){alert('اسم المستخدم لا يمكن أن يكون فارغاً');return;}
+    if(editPass&&(editPass.length<6||DEFAULT_PWS.includes(editPass))){alert('كلمة المرور لازم تكون 6 حروف أو أرقام على الأقل (ومش admin123 أو Super@2025)');return;}
     if(editUname!==editUser.username&&!editPass&&editUser.authAlias){alert('عند تغيير اسم المستخدم لازم تكتبي كلمة مرور جديدة كمان (6 حروف أو أكتر).');return;}
     const users=data.users.map(u=>u.id===editUser.id?{...u,username:editUname,password:editPass||u.password}:u);
     update('users',users);setEditUser(null);
@@ -4254,6 +4215,7 @@ function UsersModule({data,update,currentUser}){
   function saveMyCredentials(){
     if(!myUname.trim()){setMyMsg('❌ اسم المستخدم مطلوب');return;}
     if(myPass&&myPass!==myPass2){setMyMsg('❌ كلمتا المرور غير متطابقتين');return;}
+    if(myPass&&(myPass.length<6||DEFAULT_PWS.includes(myPass))){setMyMsg('❌ كلمة المرور لازم تكون 6 حروف أو أرقام على الأقل (ومش admin123 أو Super@2025)');return;}
     {const me=data.users.find(u=>u.id===currentUser.id);if(me&&me.authAlias&&myUname!==me.username&&!myPass){setMyMsg('❌ عند تغيير اسم المستخدم لازم تكتبي كلمة مرور جديدة كمان');return;}}
     const users=data.users.map(u=>u.id===currentUser.id?{...u,username:myUname,password:myPass||u.password}:u);
     update('users',users);
@@ -4304,7 +4266,7 @@ function UsersModule({data,update,currentUser}){
             <div style={{fontWeight:700}}>{u.name}</div>
           </div></td>
           <td><span className="badge badge-primary" style={{fontFamily:'monospace',fontSize:12}}>{u.username}</span></td>
-          <td><div style={{fontFamily:'monospace',fontSize:12,color:'var(--gray)',letterSpacing:1}}>{u.role==='student'?'••••••••':<PassText u={u} vault={data.vault}/>}</div></td>
+          <td><div style={{fontFamily:'monospace',fontSize:12,color:'var(--gray)',letterSpacing:1}}>{u.role==='student'?'••••••••':<PassText u={u}/>}</div></td>
           <td><span className={`badge ${roleColor[u.role]||'badge-primary'}`}>{roleLabel[u.role]||u.role}</span></td>
           <td><button className="btn btn-outline btn-sm" onClick={()=>openEdit(u)}>✏️ تعديل</button></td>
         </tr>)}</tbody>
@@ -8343,6 +8305,7 @@ function SuperUsersModule({data,update,currentUser,lang='ar'}){
   function saveEdit(){
     if(!editUname.trim()){alert(lang==='ar'?'اسم المستخدم مطلوب':'Username required');return;}
     if(editPass&&editPass!==editPass2){alert(lang==='ar'?'كلمتا المرور غير متطابقتين':'Passwords do not match');return;}
+    if(editPass&&(editPass.length<6||DEFAULT_PWS.includes(editPass))){alert(lang==='ar'?'كلمة المرور لازم تكون 6 حروف أو أرقام على الأقل (ومش admin123 أو Super@2025)':'Password must be at least 6 characters');return;}
     if(editUname!==editUser.username&&!editPass&&editUser.authAlias){alert(lang==='ar'?'عند تغيير اسم المستخدم لازم تكتبي كلمة مرور جديدة كمان (6 حروف أو أكتر).':'When changing the username, also enter a new password (6+ characters).');return;}
     const users=data.users.map(u=>u.id===editUser.id?{...u,username:editUname,password:editPass||u.password}:u);
     update('users',users);
@@ -8353,6 +8316,7 @@ function SuperUsersModule({data,update,currentUser,lang='ar'}){
   function saveMyCredentials(){
     if(!myUname.trim()){setMyMsg(lang==='ar'?'❌ اسم المستخدم مطلوب':'❌ Username required');return;}
     if(myPass&&myPass!==myPass2){setMyMsg(lang==='ar'?'❌ كلمتا المرور غير متطابقتين':'❌ Passwords do not match');return;}
+    if(myPass&&(myPass.length<6||DEFAULT_PWS.includes(myPass))){setMyMsg(lang==='ar'?'❌ كلمة المرور لازم تكون 6 حروف أو أرقام على الأقل (ومش admin123 أو Super@2025)':'❌ Password must be at least 6 characters (and not admin123 / Super@2025)');return;}
     {const me=data.users.find(u=>u.id===currentUser.id);if(me&&me.authAlias&&myUname!==me.username&&!myPass){setMyMsg(lang==='ar'?'❌ عند تغيير اسم المستخدم لازم تكتبي كلمة مرور جديدة كمان':'❌ Enter a new password when changing the username');return;}}
     const users=data.users.map(u=>u.id===currentUser.id?{...u,username:myUname,password:myPass||u.password}:u);
     update('users',users);
@@ -8420,7 +8384,7 @@ function SuperUsersModule({data,update,currentUser,lang='ar'}){
             <div style={{fontWeight:700}}>{u.name}</div>
           </div></td>
           <td><span className="badge badge-primary" style={{fontFamily:'monospace',fontSize:12}}>{u.username}</span></td>
-          <td><div style={{fontFamily:'monospace',fontSize:12,color:'var(--gray)',letterSpacing:1}}>{u.role==='student'?'••••••••':<PassText u={u} vault={data.vault}/>}</div></td>
+          <td><div style={{fontFamily:'monospace',fontSize:12,color:'var(--gray)',letterSpacing:1}}>{u.role==='student'?'••••••••':<PassText u={u}/>}</div></td>
           <td><span className={`badge ${roleColor[u.role]||'badge-primary'}`}>{roleLabel[u.role]||u.role}</span></td>
           <td>
             {u.role==='student'?(()=>{
@@ -8870,6 +8834,31 @@ function App(){
     sessionStorage.setItem('robotico_session',JSON.stringify(finalUser));setCurrentUser(finalUser);
   }
   function logout(){try{window.fbAuth&&window.fbAuth.signOut(window.fbAuth.auth);}catch(e){}sessionStorage.removeItem('robotico_session');setCurrentUser(null);}
+  // AUTO: when an admin is in and the latest data is loaded, every student without a login gets a
+  // username + password, and every account without a password gets one. The step below then saves them encrypted.
+  const autoPassRef=useRef(false);
+  React.useEffect(()=>{
+    if(!currentUser||!['admin','super_admin'].includes(currentUser.role)||autoPassRef.current)return;
+    if(window.db&&!synced)return;
+    autoPassRef.current=true;
+    setData(p=>{
+      const taken=new Set((p.users||[]).map(u=>u.username));
+      let changed=0;
+      let users=(p.users||[]).map(u=>{
+        if(['student','instructor'].includes(u.role)&&u.username&&!u.password&&!u.passEnc){changed++;return {...u,password:makePass()};}
+        return u;
+      });
+      (p.students||[]).forEach(st=>{
+        if(users.some(u=>u.studentId===st.id))return;
+        let un;do{un=makeUsername(st.name);}while(taken.has(un));taken.add(un);
+        users.push({id:makeId(),username:un,password:makePass(),role:'student',name:st.name,phone:st.phone,studentId:st.id});changed++;
+      });
+      if(!changed)return p;
+      const n={...p,users};save(n);
+      window.fbToast&&window.fbToast('🔑 اتعمل يوزر نيم وكلمة مرور تلقائياً لـ '+changed+' حساب. هتلاقيها في صفحة كل طالب ← بيانات الدخول.','warn');
+      return n;
+    });
+  },[currentUser,synced]);
   const provRef=useRef(false);
   React.useEffect(()=>{
     if(!currentUser||!['admin','super_admin'].includes(currentUser.role)||provRef.current)return;
@@ -8891,12 +8880,12 @@ function App(){
     let vk=null;
     (window.fbAuthReady||Promise.resolve()).then(async()=>{
       if(!window.fbAuth)throw {code:'auth-module-not-loaded'};
-      vk=await getVaultKey(dataRef.current.vault,true);   // passwords will be saved encrypted with this key
-      if(!vk)throw {code:'vault-cancelled'};
-      return provisionAccounts(dataRef.current,vk.key);
+      vk=await getVaultKey(true);   // passwords will be saved encrypted with this key
+      if(!vk)throw {code:'vault-no-key'};
+      return provisionAccounts(dataRef.current,vk);
     }).then(async r=>{
       const cur=dataRef.current;
-      const n={...cur,vault:vk.vault,
+      const n={...cur,
         users:(cur.users||[]).map(u=>{if(!r.uRes[u.id])return u;const {password,...rest}=u;return {...rest,...r.uRes[u.id]};}),
         students:(cur.students||[]).map(x=>r.sRes[x.id]?{...x,...r.sRes[x.id]}:x)};
       const cnt=Object.keys(r.uRes).length+Object.keys(r.sRes).length;
@@ -8912,7 +8901,7 @@ function App(){
       console.error(e);
       sessionStorage.setItem('prov_blocked','1');
       const c=e&&(e.code||e.message)||'';
-      if(c==='vault-cancelled'){window.fbToast&&window.fbToast('⏸️ لم يتم تأمين الحسابات الجديدة لأن كلمة سر الخزنة لم تُدخل. سيُطلب منك ذلك عند الدخول القادم.','warn');return;}
+      if(c==='vault-no-key'){window.fbToast&&window.fbToast('❌ تعذّر الوصول لمفتاح التشفير (secure/vaultKey). تأكدي إن قواعد Firestore فيها جزء secure للإدارة، وإنك داخلة بحساب أدمن. لم يتغيّر شيء.','err');return;}
       const hint=c==='auth-module-not-loaded'?'تعذّر تحميل وحدة Firebase Authentication (امسح الكاش Ctrl+F5).'
         :/operation-not-allowed/.test(c)?'فعّل Email/Password من Firebase ← Authentication ← Sign-in method.'
         :/permission/.test(c)?'قواعد Firestore تمنع الكتابة.'
