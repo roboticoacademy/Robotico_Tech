@@ -871,24 +871,32 @@ async function getVaultKey(allowCreate){
   try{await setDoc(ref,{k:raw,createdAt:new Date().toISOString()});}catch(e){console.warn('vault key not writable:',e.code||e);return null;}
   VAULT_KEY=await imp(raw);return VAULT_KEY;
 }
-// React hook: gives the readable password of a user (plain while not yet secured, or decrypted from passEnc)
-function usePlainPass(u){
+// React hook: readable value from a plain field or an encrypted one (enc). Admins only can decrypt.
+function useDecrypted(plain,enc){
   const [pass,setPass]=useState('');
   const [status,setStatus]=useState('none'); // ok | loading | locked | none | error
   useEffect(()=>{
     let live=true;
-    if(!u){setPass('');setStatus('none');return;}
-    if(u.password){setPass(String(u.password));setStatus('ok');return;}
-    if(!u.passEnc){setPass('');setStatus('none');return;}
+    if(plain){setPass(String(plain));setStatus('ok');return;}
+    if(!enc){setPass('');setStatus('none');return;}
     setStatus('loading');
     getVaultKey(false).then(k=>{
       if(!live)return;
       if(!k){setPass('');setStatus('locked');return;}
-      return vaultDec(k,u.passEnc).then(x=>{if(live){setPass(x);setStatus('ok');}});
+      return vaultDec(k,enc).then(x=>{if(live){setPass(x);setStatus('ok');}});
     }).catch(()=>{if(live){setPass('');setStatus('error');}});
     return ()=>{live=false;};
-  },[u&&u.password,u&&u.passEnc]);
+  },[plain,enc]);
   return {pass,status};
+}
+// readable password of a user (plain while not yet secured, or decrypted from passEnc)
+function usePlainPass(u){return useDecrypted(u&&u.password,u&&u.passEnc);}
+// WhatsApp button that sends the parent code (decrypted for admins)
+function ParentCodeBtn({s,lang}){
+  const c=useDecrypted(s.parentCode,s.parentCodeEnc);
+  const code=c.status==='ok'?c.pass:'';
+  const tip=(lang==='ar'?'إرسال كود ولي الأمر واتساب: ':'Send parent code via WhatsApp: ')+(code||(c.status==='locked'?'🔒':'—'));
+  return <button className="btn btn-outline btn-sm btn-icon" title={tip} disabled={!code} onClick={()=>{if(!code)return;window.open(waLink(s.phone,lang==='ar'?`مرحباً، كود دخول ولي الأمر لمتابعة ${s.name} على منصة الأكاديمية: ${code}\nسجّل الدخول برقم الهاتف المسجل ثم أدخل هذا الكود.`:`Hello, the parent login code to follow ${s.name} on the academy platform is: ${code}\nLog in with your registered phone number, then enter this code.`),'_blank');}}>🔑</button>;
 }
 // small inline view of a password for tables
 function PassText({u}){
@@ -931,15 +939,23 @@ async function provisionAccounts(d,vkey){
       uRes[u.id]={authUid:c.user.uid,authAlias:alias,passEnc:await vaultEnc(vkey,pw)};
     }catch(e){console.error(e);fails.push(u.username+' ('+(e.code||e.message)+')');}
   }
-  for(const st of (d.students||[]).filter(x=>x.parentCode&&!x.parentUid&&x.phone)){
+  for(const st of (d.students||[])){
+    const needAcct=!st.parentUid&&st.phone&&(st.parentCode||st.parentCodeEnc);
+    const needEnc=!!st.parentCode;              // a readable parent code is still in the data
+    if(!needAcct&&!needEnc)continue;
     try{
-      const alias='p'+rand();
-      const c=await fb.create(fb.auth2,alias+AUTH_DOMAIN,String(st.parentCode));
-      await fb.signOut(fb.auth2);
-      await setDoc(doc(window.db,'roles',c.user.uid),{role:'parent'});
-      const k='p:'+await sha('p:'+phoneKey(st.phone));
-      map[k]=[...(Array.isArray(map[k])?map[k]:[]),alias];
-      sRes[st.id]={parentUid:c.user.uid,parentAlias:alias};
+      const code=st.parentCode?String(st.parentCode):await vaultDec(vkey,st.parentCodeEnc);
+      const res={parentCodeEnc:st.parentCode?await vaultEnc(vkey,code):st.parentCodeEnc};
+      if(needAcct){
+        const alias='p'+rand();
+        const c=await fb.create(fb.auth2,alias+AUTH_DOMAIN,code);
+        await fb.signOut(fb.auth2);
+        await setDoc(doc(window.db,'roles',c.user.uid),{role:'parent'});
+        const k='p:'+await sha('p:'+phoneKey(st.phone));
+        map[k]=[...(Array.isArray(map[k])?map[k]:[]),alias];
+        res.parentUid=c.user.uid;res.parentAlias=alias;
+      }
+      sRes[st.id]=res;
     }catch(e){console.error(e);fails.push(st.name+' ('+(e.code||e.message)+')');}
   }
   return {uRes,sRes,report,fails,map};
@@ -1421,7 +1437,7 @@ function AdminPanel({data,setData,currentUser,setCurrentUser,lang,toggleLang}){
 
   React.useEffect(()=>{
     const st=data.students||[];
-    if(st.some(x=>!x.parentCode))update('students',st.map(x=>x.parentCode?x:{...x,parentCode:makeParentCode()}));
+    if(st.some(x=>!x.parentCode&&!x.parentCodeEnc))update('students',st.map(x=>(x.parentCode||x.parentCodeEnc)?x:{...x,parentCode:makeParentCode()}));
   },[data.students]);
   const trialCount=useMemo(()=>(data.trials||[]).filter(t=>!t.converted).length,[data.trials]);
 
@@ -2511,7 +2527,7 @@ function StudentsModule({data,update,lang='ar'}){
                 <td>{s.phone&&<span style={{fontSize:12,fontFamily:'monospace',direction:'ltr',display:'inline-block'}}>{s.phone}</span>}</td>
                 <td><div style={{display:'flex',gap:4,flexWrap:'wrap',minWidth:150}}>
                   <button className="btn btn-ghost btn-sm btn-icon" title="عرض" onClick={()=>setViewSt(s)}>👁️</button>
-                  <button className="btn btn-outline btn-sm btn-icon" title={(lang==='ar'?'إرسال كود ولي الأمر واتساب: ':'Send parent code via WhatsApp: ')+(s.parentCode||'—')} onClick={()=>{if(!s.parentCode)return;window.open(waLink(s.phone,lang==='ar'?`مرحباً، كود دخول ولي الأمر لمتابعة ${s.name} على منصة الأكاديمية: ${s.parentCode}\nسجّل الدخول برقم الهاتف المسجل ثم أدخل هذا الكود.`:`Hello, the parent login code to follow ${s.name} on the academy platform is: ${s.parentCode}\nLog in with your registered phone number, then enter this code.`),'_blank');}}>🔑</button>
+                  <ParentCodeBtn s={s} lang={lang}/>
                   <button className="btn btn-outline btn-sm btn-icon" title="تعديل" onClick={()=>setEditSt(s)}>✏️</button>
                   {s.phone&&<a className="btn btn-wa btn-sm btn-icon" href={waLink(s.phone)} target="_blank" rel="noreferrer" title="واتساب">💬</a>}
                   {(()=>{const isLast=GRADES.indexOf(s.grade||'Grade 1')>=GRADES.length-1;const alreadyPassed=(s.gradeHistory||[]).some(h=>h.grade===(s.grade||'Grade 1')&&h.result==='pass');return isLast&&alreadyPassed?null:<button className="btn btn-orange btn-sm" title="تسجيل اجتياز المستوى ونقل الطالب للمستوى التالي" onClick={()=>setGradeExam(s)}>🏆 اجتاز المستوى</button>;})()}
@@ -8297,7 +8313,7 @@ function SuperUsersModule({data,update,currentUser,lang='ar'}){
   const [msg,setMsg]=useState('');
 
   // Also manage super_admin own credentials
-  const [myUname,setMyUname]=useState('');
+  const [myUnameIn,setMyUname]=useState('');
   const [myPass,setMyPass]=useState('');
   const [myPass2,setMyPass2]=useState('');
   const [myMsg,setMyMsg]=useState('');
@@ -8314,6 +8330,7 @@ function SuperUsersModule({data,update,currentUser,lang='ar'}){
     setTimeout(()=>setMsg(''),3000);
   }
   function saveMyCredentials(){
+    const myUname=(myUnameIn.trim()||(data.users.find(u=>u.id===currentUser.id)||{}).username||'');   // empty box = keep current username
     if(!myUname.trim()){setMyMsg(lang==='ar'?'❌ اسم المستخدم مطلوب':'❌ Username required');return;}
     if(myPass&&myPass!==myPass2){setMyMsg(lang==='ar'?'❌ كلمتا المرور غير متطابقتين':'❌ Passwords do not match');return;}
     if(myPass&&(myPass.length<6||DEFAULT_PWS.includes(myPass))){setMyMsg(lang==='ar'?'❌ كلمة المرور لازم تكون 6 حروف أو أرقام على الأقل (ومش admin123 أو Super@2025)':'❌ Password must be at least 6 characters (and not admin123 / Super@2025)');return;}
@@ -8345,7 +8362,7 @@ function SuperUsersModule({data,update,currentUser,lang='ar'}){
           <label className="form-label">{lang==='ar'?'اسم المستخدم الحالي':'Current Username'}</label>
           <div className="cred-box"><span className="cred-text">{myUser?.username}</span></div>
         </div>
-        <Input label={lang==='ar'?'اسم المستخدم الجديد':'New Username'} value={myUname} onChange={e=>setMyUname(e.target.value)} placeholder={myUser?.username}/>
+        <Input label={lang==='ar'?'اسم المستخدم الجديد':'New Username'} value={myUnameIn} onChange={e=>setMyUname(e.target.value)} placeholder={myUser?.username}/>
       </div>
       <div className="form-row">
         <Input label={lang==='ar'?'كلمة المرور الجديدة':'New Password'} type={showPass?'text':'password'} value={myPass} onChange={e=>setMyPass(e.target.value)} placeholder="••••••••"/>
@@ -8864,7 +8881,7 @@ function App(){
     if(!currentUser||!['admin','super_admin'].includes(currentUser.role)||provRef.current)return;
     if(window.db&&!synced)return; // wait for the latest data from Firebase first
     if(sessionStorage.getItem('prov_blocked'))return;
-    const work=(data.users||[]).some(u=>u.password&&u.username)||(data.students||[]).some(x=>x.parentCode&&!x.parentUid&&x.phone);
+    const work=(data.users||[]).some(u=>u.password&&u.username)||(data.students||[]).some(x=>x.parentCode||(!x.parentUid&&x.phone&&x.parentCodeEnc));
     if(!work)return;
     // Safety check FIRST: never switch to secure login unless the data can really be saved
     const sz=o=>new Blob([JSON.stringify(o)]).size;
@@ -8887,7 +8904,7 @@ function App(){
       const cur=dataRef.current;
       const n={...cur,
         users:(cur.users||[]).map(u=>{if(!r.uRes[u.id])return u;const {password,...rest}=u;return {...rest,...r.uRes[u.id]};}),
-        students:(cur.students||[]).map(x=>r.sRes[x.id]?{...x,...r.sRes[x.id]}:x)};
+        students:(cur.students||[]).map(x=>{if(!r.sRes[x.id])return x;const {parentCode,...rest}=x;return {...rest,...r.sRes[x.id]};})};
       const cnt=Object.keys(r.uRes).length+Object.keys(r.sRes).length;
       if(!cnt){if(r.fails.length)window.fbToast&&window.fbToast('❌ تعذّر إنشاء الحسابات: '+r.fails.join('، '),'err');return;}
       const {doc,setDoc}=window.firebaseFirestore;
@@ -8895,7 +8912,7 @@ function App(){
       await setDoc(doc(window.db,'public','loginMap'),r.map);        // 2) only then switch login to secure mode
       try{localStorage.setItem(KEY,JSON.stringify(n));}catch(e){}
       setData(n);
-      window.fbToast&&window.fbToast('✅ تم تأمين '+cnt+' حساب وحفظ كلمات المرور متشفّرة.'+(r.fails.length?' تعذّر: '+r.fails.join('، '):''),'warn');
+      window.fbToast&&window.fbToast('✅ تم تأمين '+cnt+' حساب وحفظ كلمات المرور وأكواد أولياء الأمور متشفّرة.'+(r.fails.length?' تعذّر: '+r.fails.join('، '):''),'warn');
       if(r.report.length)showSecrets(r.report.join('\n'));
     }).catch(e=>{
       console.error(e);
