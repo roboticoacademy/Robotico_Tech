@@ -8658,6 +8658,7 @@ function App(){
   const [data,setData]=useState(load);
   const dataRef=useRef(data);dataRef.current=data;
   const [authUid,setAuthUid]=useState(null);
+  const [synced,setSynced]=useState(false);
   React.useEffect(()=>{
     let un;
     (window.fbAuthReady||Promise.resolve()).then(()=>{
@@ -8674,6 +8675,7 @@ function App(){
   const ref = doc(window.db, "robotico", "mainData");
 
   const unsubscribe = onSnapshot(ref, (snap)=>{
+    setSynced(true);
     if(!snap.exists()){
       console.log("⚠️ No Robotico data found in Firebase");
       return;
@@ -8730,22 +8732,33 @@ function App(){
   function logout(){try{window.fbAuth&&window.fbAuth.signOut(window.fbAuth.auth);}catch(e){}sessionStorage.removeItem('robotico_session');setCurrentUser(null);}
   const provRef=useRef(false);
   React.useEffect(()=>{
-    if(!currentUser||!['admin','super_admin'].includes(currentUser.role)||provRef.current||!window.fbAuth)return;
+    if(!currentUser||!['admin','super_admin'].includes(currentUser.role)||provRef.current)return;
+    if(window.db&&!synced)return; // wait for the latest data from Firebase first
     const work=(data.users||[]).some(u=>u.password&&u.username)||(data.students||[]).some(x=>x.parentCode&&!x.parentUid&&x.phone);
     if(!work)return;
     provRef.current=true;
-    provisionAccounts(dataRef.current).then(r=>{
+    window.fbToast&&window.fbToast('🔐 جاري تأمين الحسابات... لا تغلق الصفحة','warn');
+    (window.fbAuthReady||Promise.resolve()).then(()=>{
+      if(!window.fbAuth)throw {code:'auth-module-not-loaded'};
+      return provisionAccounts(dataRef.current);
+    }).then(r=>{
       const cur=dataRef.current;
       const n={...cur,
         users:(cur.users||[]).map(u=>{if(!r.uRes[u.id])return u;const {password,...rest}=u;return {...rest,...r.uRes[u.id]};}),
         students:(cur.students||[]).map(x=>r.sRes[x.id]?{...x,...r.sRes[x.id]}:x)};
       const cnt=Object.keys(r.uRes).length+Object.keys(r.sRes).length;
-      if(cnt){setData(n);save(n);window.fbToast&&window.fbToast('🔐 تم تأمين '+cnt+' حساب (إزالة كلمات المرور من البيانات).'+(r.fails.length?' تعذّر: '+r.fails.join('، '):''),'warn');}
-      else if(r.fails.length)window.fbToast&&window.fbToast('❌ تعذّر إنشاء بعض الحسابات: '+r.fails.join('، '),'err');
+      if(cnt){setData(n);save(n);window.fbToast&&window.fbToast('✅ تم تأمين '+cnt+' حساب وإزالة كلمات المرور من البيانات.'+(r.fails.length?' تعذّر: '+r.fails.join('، '):''),'warn');}
+      else if(r.fails.length)window.fbToast&&window.fbToast('❌ تعذّر إنشاء الحسابات: '+r.fails.join('، '),'err');
       if(r.report.length)alert('كلمات مرور جديدة (كانت ضعيفة أو افتراضية) — احتفظ بها:\n\n'+r.report.join('\n'));
-    }).catch(e=>{console.error(e);window.fbToast&&window.fbToast('❌ فشل تأمين الحسابات ('+(e.code||e.message)+') — تأكد من تفعيل Email/Password في Firebase Authentication','err');})
-      .finally(()=>{provRef.current=false;});
-  },[data.users,data.students,currentUser]);
+    }).catch(e=>{
+      console.error(e);
+      const c=e&&(e.code||e.message)||'';
+      const hint=c==='auth-module-not-loaded'?'تعذّر تحميل وحدة Firebase Authentication (تأكد من الاتصال وأنك رفعت النسخة الجديدة وامسح الكاش Ctrl+F5).'
+        :/operation-not-allowed/.test(c)?'فعّل Email/Password من Firebase ← Authentication ← Sign-in method.'
+        :/permission/.test(c)?'قواعد Firestore تمنع الكتابة حالياً.':'';
+      window.fbToast&&window.fbToast('❌ فشل تأمين الحسابات ('+c+'). '+hint,'err');
+    }).finally(()=>{provRef.current=false;});
+  },[data.users,data.students,currentUser,synced]);
 
   // Also block parent if student is suspended
   function doParentLogin(u){
