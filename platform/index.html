@@ -844,6 +844,15 @@ async function getLoginMap(){
   const sn=await getDoc(doc(window.db,'public','loginMap'));
   return sn.exists()?sn.data():{};
 }
+function showSecrets(text){
+  const o=document.createElement('div');
+  o.style.cssText='position:fixed;inset:0;background:rgba(7,21,42,.8);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px';
+  o.innerHTML='<div style="background:#fff;border-radius:16px;max-width:520px;width:100%;padding:22px;font-family:Cairo,sans-serif;direction:rtl"><div style="font-weight:800;font-size:16px;color:#0B1F3A;margin-bottom:8px">🔑 كلمات مرور جديدة — احفظها الآن</div><div style="font-size:13px;color:#64748B;margin-bottom:10px">لن تظهر مرة أخرى. انسخها واحفظها في مكان آمن.</div><textarea readonly style="width:100%;height:130px;direction:ltr;font-family:monospace;font-size:13px;padding:10px;border:1.5px solid #E6E1D6;border-radius:10px"></textarea><div style="display:flex;gap:8px;margin-top:12px"><button id="sc-copy" style="flex:1;padding:10px;border-radius:10px;border:1.5px solid #0B1F3A;background:#fff;font-weight:700;cursor:pointer">📋 نسخ</button><button id="sc-ok" style="flex:1;padding:10px;border-radius:10px;border:none;background:#0B1F3A;color:#fff;font-weight:700;cursor:pointer">حفظتها، إغلاق</button></div></div>';
+  document.body.appendChild(o);
+  const ta=o.querySelector('textarea');ta.value=text;ta.select();
+  o.querySelector('#sc-copy').onclick=()=>{ta.select();try{navigator.clipboard.writeText(text);}catch(e){document.execCommand('copy');}};
+  o.querySelector('#sc-ok').onclick=()=>o.remove();
+}
 // Creates Auth accounts for users that still carry a plaintext password, and for parents' codes.
 async function provisionAccounts(d){
   const fb=window.fbAuth,{doc,getDoc,setDoc}=window.firebaseFirestore;
@@ -873,8 +882,7 @@ async function provisionAccounts(d){
       sRes[st.id]={parentUid:c.user.uid,parentAlias:alias};
     }catch(e){console.error(e);fails.push(st.name+' ('+(e.code||e.message)+')');}
   }
-  if(Object.keys(uRes).length||Object.keys(sRes).length)await setDoc(mapRef,map);
-  return {uRes,sRes,report,fails};
+  return {uRes,sRes,report,fails,map};
 }
 
 function LoginPage({data,setCurrentUser,setParentUser,lang,toggleLang}){
@@ -8734,29 +8742,46 @@ function App(){
   React.useEffect(()=>{
     if(!currentUser||!['admin','super_admin'].includes(currentUser.role)||provRef.current)return;
     if(window.db&&!synced)return; // wait for the latest data from Firebase first
+    if(sessionStorage.getItem('prov_blocked'))return;
     const work=(data.users||[]).some(u=>u.password&&u.username)||(data.students||[]).some(x=>x.parentCode&&!x.parentUid&&x.phone);
     if(!work)return;
+    // Safety check FIRST: never switch to secure login unless the data can really be saved
+    const sz=o=>new Blob([JSON.stringify(o)]).size;
+    const total=sz(dataRef.current);
+    if(total>950000){
+      const top=Object.entries(dataRef.current).map(([k,v])=>[k,sz(v===undefined?'':v)]).sort((x,y)=>y[1]-x[1]).slice(0,5).map(([k,n])=>k+' ('+Math.round(n/1024)+'KB)').join('، ');
+      sessionStorage.setItem('prov_blocked','1');
+      window.fbToast&&window.fbToast('⚠️ تم إيقاف تأمين الحسابات (لم يتغيّر أي شيء): حجم البيانات '+Math.round(total/1024)+' KB قريب من حد Firebase (1024 KB). أكبر الأقسام: '+top,'err');
+      return;
+    }
     provRef.current=true;
     window.fbToast&&window.fbToast('🔐 جاري تأمين الحسابات... لا تغلق الصفحة','warn');
     (window.fbAuthReady||Promise.resolve()).then(()=>{
       if(!window.fbAuth)throw {code:'auth-module-not-loaded'};
       return provisionAccounts(dataRef.current);
-    }).then(r=>{
+    }).then(async r=>{
       const cur=dataRef.current;
       const n={...cur,
         users:(cur.users||[]).map(u=>{if(!r.uRes[u.id])return u;const {password,...rest}=u;return {...rest,...r.uRes[u.id]};}),
         students:(cur.students||[]).map(x=>r.sRes[x.id]?{...x,...r.sRes[x.id]}:x)};
       const cnt=Object.keys(r.uRes).length+Object.keys(r.sRes).length;
-      if(cnt){setData(n);save(n);window.fbToast&&window.fbToast('✅ تم تأمين '+cnt+' حساب وإزالة كلمات المرور من البيانات.'+(r.fails.length?' تعذّر: '+r.fails.join('، '):''),'warn');}
-      else if(r.fails.length)window.fbToast&&window.fbToast('❌ تعذّر إنشاء الحسابات: '+r.fails.join('، '),'err');
-      if(r.report.length)alert('كلمات مرور جديدة (كانت ضعيفة أو افتراضية) — احتفظ بها:\n\n'+r.report.join('\n'));
+      if(!cnt){if(r.fails.length)window.fbToast&&window.fbToast('❌ تعذّر إنشاء الحسابات: '+r.fails.join('، '),'err');return;}
+      const {doc,setDoc}=window.firebaseFirestore;
+      await setDoc(doc(window.db,'robotico','mainData'),n);          // 1) data must be saved first
+      await setDoc(doc(window.db,'public','loginMap'),r.map);        // 2) only then switch login to secure mode
+      try{localStorage.setItem(KEY,JSON.stringify(n));}catch(e){}
+      setData(n);
+      window.fbToast&&window.fbToast('✅ تم تأمين '+cnt+' حساب وإزالة كلمات المرور من البيانات.'+(r.fails.length?' تعذّر: '+r.fails.join('، '):''),'warn');
+      if(r.report.length)showSecrets(r.report.join('\n'));
     }).catch(e=>{
       console.error(e);
+      sessionStorage.setItem('prov_blocked','1');
       const c=e&&(e.code||e.message)||'';
-      const hint=c==='auth-module-not-loaded'?'تعذّر تحميل وحدة Firebase Authentication (تأكد من الاتصال وأنك رفعت النسخة الجديدة وامسح الكاش Ctrl+F5).'
+      const hint=c==='auth-module-not-loaded'?'تعذّر تحميل وحدة Firebase Authentication (امسح الكاش Ctrl+F5).'
         :/operation-not-allowed/.test(c)?'فعّل Email/Password من Firebase ← Authentication ← Sign-in method.'
-        :/permission/.test(c)?'قواعد Firestore تمنع الكتابة حالياً.':'';
-      window.fbToast&&window.fbToast('❌ فشل تأمين الحسابات ('+c+'). '+hint,'err');
+        :/permission/.test(c)?'قواعد Firestore تمنع الكتابة.'
+        :/invalid-argument|exceeds|size/i.test(c+(e&&e.message||''))?'حجم البيانات أكبر من حد Firebase (1MB).':'';
+      window.fbToast&&window.fbToast('❌ لم يكتمل التأمين ('+c+'). '+hint+' الدخول القديم ما زال يعمل ولم يتغيّر شيء.','err');
     }).finally(()=>{provRef.current=false;});
   },[data.users,data.students,currentUser,synced]);
 
